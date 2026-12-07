@@ -30,6 +30,7 @@
 #include <opus.h>
 
 #include <dlfcn.h>
+#include <jni.h>
 
 #include <algorithm>
 #include <cctype>
@@ -380,6 +381,8 @@ public:
     mIn = openStream(AAUDIO_DIRECTION_INPUT);
     if (!mIn) {
       LOGE("Mic stream failed. Is the microphone permission granted to the launcher?");
+    } else {
+      enableVoiceEffects();
     }
 
     mNetThread = std::thread([this] { netLoop(); });
@@ -396,6 +399,7 @@ public:
     if (mCaptureThread.joinable()) mCaptureThread.join();
     if (mNetThread.joinable()) mNetThread.join();
 
+    releaseVoiceEffects();
     closeStream(mIn);
     if (mSock >= 0) {
       close(mSock);
@@ -519,6 +523,8 @@ private:
   std::mutex mPeersMutex;
   std::unordered_map<uint16_t, Peer> mPeers;
   Peer mSelfPeer; // local "hear yourself" channel (no decoder, PCM fed directly)
+  jobject mFxAec = nullptr; // global refs: platform AEC/NS (auto-enabled)
+  jobject mFxNs = nullptr;
 
   static int64_t nowMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -542,6 +548,115 @@ private:
       if (peer.dec) opus_decoder_destroy(peer.dec);
     }
     mPeers.clear();
+  }
+
+  // Auto-enable the platform AEC + Noise Suppressor — the same
+  // android.media.audiofx classes the launcher's Discord voice stack uses —
+  // bound to our capture stream's audio session at startup. (The default
+  // session is NONE, hence the ALLOCATE request in openStream.)
+  void enableVoiceEffects() {
+    if (!mIn) return;
+    JavaVM *vm = ll::mod::NativeMod::current()->getJavaVM();
+    if (!vm) {
+      note("AEC/NS: no JavaVM");
+      return;
+    }
+    JNIEnv *env = nullptr;
+    bool attached = false;
+    if (vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) != JNI_OK) {
+      if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) {
+        note("AEC/NS: JNI attach failed");
+        return;
+      }
+      attached = true;
+    }
+    const jint sid = AAudioStream_getSessionId(mIn);
+    if (sid <= 0) {
+      note("AEC/NS: no audio session id");
+    } else {
+      mFxAec = createFx(env, sid, "android/media/audiofx/AcousticEchoCanceler");
+      mFxNs = createFx(env, sid, "android/media/audiofx/NoiseSuppressor");
+      const int n = (mFxAec ? 1 : 0) + (mFxNs ? 1 : 0);
+      if (n == 2) {
+        note("AEC + NS auto-on (2/2)");
+      } else if (n == 1) {
+        note("AEC/NS partial (1/2)");
+      } else {
+        note("AEC/NS unavailable on device");
+      }
+    }
+    if (attached) vm->DetachCurrentThread();
+  }
+
+  // Creates one AudioEffect via its static create(session) and enables it.
+  // Returns a global ref (kept alive until releaseVoiceEffects), or null.
+  static jobject createFx(JNIEnv *env, jint session, const char *className) {
+    jclass cls = env->FindClass(className);
+    if (!cls) {
+      env->ExceptionClear();
+      return nullptr;
+    }
+    const std::string sig = std::string("(I)L") + className + ";";
+    jmethodID create = env->GetStaticMethodID(cls, "create", sig.c_str());
+    if (!create) {
+      env->ExceptionClear();
+      env->DeleteLocalRef(cls);
+      return nullptr;
+    }
+    jobject obj = env->CallStaticObjectMethod(cls, create, session);
+    if (env->ExceptionCheck() || !obj) {
+      env->ExceptionClear();
+      if (obj) env->DeleteLocalRef(obj);
+      env->DeleteLocalRef(cls);
+      return nullptr;
+    }
+    jmethodID setEnabled = env->GetMethodID(cls, "setEnabled", "(Z)Z");
+    if (setEnabled) {
+      env->CallBooleanMethod(obj, setEnabled, static_cast<jboolean>(1));
+      if (env->ExceptionCheck()) env->ExceptionClear();
+    } else {
+      env->ExceptionClear();
+    }
+    jobject global = env->NewGlobalRef(obj);
+    env->DeleteLocalRef(obj);
+    env->DeleteLocalRef(cls);
+    return global;
+  }
+
+  void releaseVoiceEffects() {
+    if (!mFxAec && !mFxNs) return;
+    JavaVM *vm = ll::mod::NativeMod::current()->getJavaVM();
+    if (!vm) {
+      mFxAec = nullptr;
+      mFxNs = nullptr;
+      return;
+    }
+    JNIEnv *env = nullptr;
+    bool attached = false;
+    if (vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) != JNI_OK) {
+      if (vm->AttachCurrentThread(&env, nullptr) == JNI_OK && env) {
+        attached = true;
+      }
+    }
+    if (env) {
+      for (jobject *fx : {&mFxAec, &mFxNs}) {
+        if (!*fx) continue;
+        jclass cls = env->GetObjectClass(*fx);
+        if (cls) {
+          jmethodID rel = env->GetMethodID(cls, "release", "()V");
+          if (rel) {
+            env->CallVoidMethod(*fx, rel);
+            if (env->ExceptionCheck()) env->ExceptionClear();
+          } else {
+            env->ExceptionClear();
+          }
+          env->DeleteLocalRef(cls);
+        }
+        env->DeleteGlobalRef(*fx);
+        *fx = nullptr;
+      }
+    }
+    if (attached) vm->DetachCurrentThread();
   }
 
   static void releaseVoice(Peer &p) {
@@ -691,6 +806,8 @@ private:
     AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
     if (dir == AAUDIO_DIRECTION_INPUT) {
       AAudioStreamBuilder_setInputPreset(b, AAUDIO_INPUT_PRESET_VOICE_COMMUNICATION);
+      // Allocate an audio session so platform effects (AEC/NS) can attach.
+      AAudioStreamBuilder_setSessionId(b, AAUDIO_SESSION_ID_ALLOCATE);
     } else {
       AAudioStreamBuilder_setUsage(b, AAUDIO_USAGE_GAME);
     }
