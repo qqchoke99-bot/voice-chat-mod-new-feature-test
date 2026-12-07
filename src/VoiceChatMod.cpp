@@ -382,7 +382,10 @@ public:
     if (!mIn) {
       LOGE("Mic stream failed. Is the microphone permission granted to the launcher?");
     } else {
-      enableVoiceEffects();
+      // Auto-enable the launcher's built-in voice processing (VoiceHook —
+      // AEC3 + RNNoise + WebRTC NS). Strictly best-effort and off-thread:
+      // it must never block or crash startup.
+      std::thread([this] { enableLauncherVoiceFx(); }).detach();
     }
 
     mNetThread = std::thread([this] { netLoop(); });
@@ -399,7 +402,6 @@ public:
     if (mCaptureThread.joinable()) mCaptureThread.join();
     if (mNetThread.joinable()) mNetThread.join();
 
-    releaseVoiceEffects();
     closeStream(mIn);
     if (mSock >= 0) {
       close(mSock);
@@ -523,8 +525,6 @@ private:
   std::mutex mPeersMutex;
   std::unordered_map<uint16_t, Peer> mPeers;
   Peer mSelfPeer; // local "hear yourself" channel (no decoder, PCM fed directly)
-  jobject mFxAec = nullptr; // global refs: platform AEC/NS (auto-enabled)
-  jobject mFxNs = nullptr;
 
   static int64_t nowMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -550,112 +550,192 @@ private:
     mPeers.clear();
   }
 
-  // Auto-enable the platform AEC + Noise Suppressor — the same
-  // android.media.audiofx classes the launcher's Discord voice stack uses —
-  // bound to our capture stream's audio session at startup. (The default
-  // session is NONE, hence the ALLOCATE request in openStream.)
-  void enableVoiceEffects() {
-    if (!mIn) return;
-    JavaVM *vm = ll::mod::NativeMod::current()->getJavaVM();
+  // Auto-enable the launcher's built-in voice processing — VoiceHook
+  // (org.levimc.launcher.audio): in-process capture hooks running WebRTC AEC3
+  // + RNNoise + WebRTC NS over our mic stream ("the game AEC/NS"). Writes the
+  // lab prefs (voice_dsp: hook_enabled / ns_mode=Highest / max_quality), then
+  // re-runs installFromPrefs so they take effect, then refresh() so our .so's
+  // GOT entries get patched too. Strictly best-effort: runs off-thread, every
+  // failure is only noted — it can never block or crash game startup.
+  void enableLauncherVoiceFx() {
+    auto *self = ll::mod::NativeMod::current();
+    JavaVM *vm = self ? self->getJavaVM() : nullptr;
     if (!vm) {
-      note("AEC/NS: no JavaVM");
+      note("voicefx: no JavaVM");
       return;
     }
     JNIEnv *env = nullptr;
     bool attached = false;
     if (vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) != JNI_OK) {
       if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) {
-        note("AEC/NS: JNI attach failed");
+        note("voicefx: JNI attach failed");
         return;
       }
       attached = true;
     }
-    const jint sid = AAudioStream_getSessionId(mIn);
-    if (sid <= 0) {
-      note("AEC/NS: no audio session id");
-    } else {
-      mFxAec = createFx(env, sid, "android/media/audiofx/AcousticEchoCanceler");
-      mFxNs = createFx(env, sid, "android/media/audiofx/NoiseSuppressor");
-      const int n = (mFxAec ? 1 : 0) + (mFxNs ? 1 : 0);
-      if (n == 2) {
-        note("AEC + NS auto-on (2/2)");
-      } else if (n == 1) {
-        note("AEC/NS partial (1/2)");
+    if (env->PushLocalFrame(32) != 0) {
+      note("voicefx: local frame failed");
+      if (attached) vm->DetachCurrentThread();
+      return;
+    }
+
+    jclass vh = env->FindClass("org/levimc/launcher/audio/VoiceHook");
+    if (!vh) {
+      env->ExceptionClear();
+      note("voicefx: launcher VoiceHook not present (stock launcher?)");
+      env->PopLocalFrame(nullptr);
+      if (attached) vm->DetachCurrentThread();
+      return;
+    }
+
+    // Application context (needed for SharedPreferences).
+    jobject app = nullptr;
+    jclass at = env->FindClass("android/app/ActivityThread");
+    if (at) {
+      jmethodID curApp =
+          env->GetStaticMethodID(at, "currentApplication", "()Landroid/app/Application;");
+      if (curApp) {
+        app = env->CallStaticObjectMethod(at, curApp);
+        if (env->ExceptionCheck()) {
+          env->ExceptionClear();
+          app = nullptr;
+        }
       } else {
-        note("AEC/NS unavailable on device");
+        env->ExceptionClear();
+      }
+    } else {
+      env->ExceptionClear();
+    }
+    if (!app) {
+      note("voicefx: no Application context");
+      env->PopLocalFrame(nullptr);
+      if (attached) vm->DetachCurrentThread();
+      return;
+    }
+
+    // Persist: hook_enabled=true, ns_mode=5 (RNNoise + WebRTC NS = "Highest"),
+    // max_quality=true — the lab screen then shows exactly what we set.
+    jclass ctxCls = env->GetObjectClass(app);
+    jmethodID getPrefs = env->GetMethodID(
+        ctxCls, "getSharedPreferences",
+        "(Ljava/lang/String;I)Landroid/content/SharedPreferences;");
+    if (!getPrefs) {
+      env->ExceptionClear();
+      env->PopLocalFrame(nullptr);
+      if (attached) vm->DetachCurrentThread();
+      return;
+    }
+    jstring name = env->NewStringUTF("voice_dsp");
+    jobject prefs = env->CallObjectMethod(app, getPrefs, name, 0 /* MODE_PRIVATE */);
+    if (env->ExceptionCheck() || !prefs) {
+      env->ExceptionClear();
+      note("voicefx: prefs unavailable");
+      env->PopLocalFrame(nullptr);
+      if (attached) vm->DetachCurrentThread();
+      return;
+    }
+    jclass spCls = env->GetObjectClass(prefs);
+    jmethodID edit = env->GetMethodID(
+        spCls, "edit", "()Landroid/content/SharedPreferences$Editor;");
+    jobject ed = nullptr;
+    if (edit) {
+      ed = env->CallObjectMethod(prefs, edit);
+      if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        ed = nullptr;
+      }
+    } else {
+      env->ExceptionClear();
+    }
+    if (ed) {
+      jclass edCls = env->GetObjectClass(ed);
+      jmethodID putBool = env->GetMethodID(
+          edCls, "putBoolean",
+          "(Ljava/lang/String;Z)Landroid/content/SharedPreferences$Editor;");
+      jmethodID putInt = env->GetMethodID(
+          edCls, "putInt",
+          "(Ljava/lang/String;I)Landroid/content/SharedPreferences$Editor;");
+      jmethodID apply = env->GetMethodID(edCls, "apply", "()V");
+      jobject cur = ed;
+      if (putBool) {
+        jstring k1 = env->NewStringUTF("hook_enabled");
+        cur = env->CallObjectMethod(cur, putBool, k1, static_cast<jboolean>(1));
+        if (env->ExceptionCheck()) {
+          env->ExceptionClear();
+          cur = ed;
+        }
+        jstring k2 = env->NewStringUTF("max_quality");
+        cur = env->CallObjectMethod(cur, putBool, k2, static_cast<jboolean>(1));
+        if (env->ExceptionCheck()) {
+          env->ExceptionClear();
+          cur = ed;
+        }
+      } else {
+        env->ExceptionClear();
+      }
+      if (putInt) {
+        jstring k3 = env->NewStringUTF("ns_mode");
+        cur = env->CallObjectMethod(cur, putInt, k3, static_cast<jint>(5));
+        if (env->ExceptionCheck()) {
+          env->ExceptionClear();
+          cur = ed;
+        }
+      } else {
+        env->ExceptionClear();
+      }
+      if (apply) {
+        env->CallVoidMethod(cur, apply);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+      } else {
+        env->ExceptionClear();
       }
     }
-    if (attached) vm->DetachCurrentThread();
-  }
 
-  // Creates one AudioEffect via its static create(session) and enables it.
-  // Returns a global ref (kept alive until releaseVoiceEffects), or null.
-  static jobject createFx(JNIEnv *env, jint session, const char *className) {
-    jclass cls = env->FindClass(className);
-    if (!cls) {
+    // (Re)install with those prefs — installFromPrefs is documented safe to
+    // call repeatedly; it applies the settings + setEnabled(hook_enabled).
+    bool installed = false;
+    jmethodID install = env->GetStaticMethodID(
+        vh, "installFromPrefs", "(Landroid/content/Context;)Z");
+    if (install) {
+      installed = env->CallStaticBooleanMethod(vh, install, app) == JNI_TRUE;
+      if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        installed = false;
+      }
+    } else {
       env->ExceptionClear();
-      return nullptr;
     }
-    const std::string sig = std::string("(I)L") + className + ";";
-    jmethodID create = env->GetStaticMethodID(cls, "create", sig.c_str());
-    if (!create) {
-      env->ExceptionClear();
-      env->DeleteLocalRef(cls);
-      return nullptr;
-    }
-    jobject obj = env->CallStaticObjectMethod(cls, create, session);
-    if (env->ExceptionCheck() || !obj) {
-      env->ExceptionClear();
-      if (obj) env->DeleteLocalRef(obj);
-      env->DeleteLocalRef(cls);
-      return nullptr;
-    }
-    jmethodID setEnabled = env->GetMethodID(cls, "setEnabled", "(Z)Z");
-    if (setEnabled) {
-      env->CallBooleanMethod(obj, setEnabled, static_cast<jboolean>(1));
+
+    // Patch our freshly-loaded .so's GOT entries for the hooked symbols.
+    jmethodID refresh = env->GetStaticMethodID(vh, "refresh", "()Z");
+    if (refresh && installed) {
+      env->CallStaticBooleanMethod(vh, refresh);
       if (env->ExceptionCheck()) env->ExceptionClear();
     } else {
       env->ExceptionClear();
     }
-    jobject global = env->NewGlobalRef(obj);
-    env->DeleteLocalRef(obj);
-    env->DeleteLocalRef(cls);
-    return global;
-  }
 
-  void releaseVoiceEffects() {
-    if (!mFxAec && !mFxNs) return;
-    JavaVM *vm = ll::mod::NativeMod::current()->getJavaVM();
-    if (!vm) {
-      mFxAec = nullptr;
-      mFxNs = nullptr;
-      return;
-    }
-    JNIEnv *env = nullptr;
-    bool attached = false;
-    if (vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) != JNI_OK) {
-      if (vm->AttachCurrentThread(&env, nullptr) == JNI_OK && env) {
-        attached = true;
+    // Surface the hook's own status in our diag channel (logcat VoiceChat).
+    jmethodID status =
+        env->GetStaticMethodID(vh, "status", "()Ljava/lang/String;");
+    if (status) {
+      jobject js = env->CallStaticObjectMethod(vh, status);
+      if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        js = nullptr;
       }
-    }
-    if (env) {
-      for (jobject *fx : {&mFxAec, &mFxNs}) {
-        if (!*fx) continue;
-        jclass cls = env->GetObjectClass(*fx);
-        if (cls) {
-          jmethodID rel = env->GetMethodID(cls, "release", "()V");
-          if (rel) {
-            env->CallVoidMethod(*fx, rel);
-            if (env->ExceptionCheck()) env->ExceptionClear();
-          } else {
-            env->ExceptionClear();
-          }
-          env->DeleteLocalRef(cls);
+      if (js) {
+        const char *utf = env->GetStringUTFChars(static_cast<jstring>(js), nullptr);
+        if (utf) {
+          note(std::string("voicefx: ") + utf + (installed ? " [auto-on]" : ""));
+          env->ReleaseStringUTFChars(static_cast<jstring>(js), utf);
         }
-        env->DeleteGlobalRef(*fx);
-        *fx = nullptr;
       }
+    } else {
+      env->ExceptionClear();
     }
+
+    env->PopLocalFrame(nullptr);
     if (attached) vm->DetachCurrentThread();
   }
 
@@ -806,8 +886,6 @@ private:
     AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
     if (dir == AAUDIO_DIRECTION_INPUT) {
       AAudioStreamBuilder_setInputPreset(b, AAUDIO_INPUT_PRESET_VOICE_COMMUNICATION);
-      // Allocate an audio session so platform effects (AEC/NS) can attach.
-      AAudioStreamBuilder_setSessionId(b, AAUDIO_SESSION_ID_ALLOCATE);
     } else {
       AAudioStreamBuilder_setUsage(b, AAUDIO_USAGE_GAME);
     }
